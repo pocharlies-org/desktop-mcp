@@ -9,7 +9,9 @@ Two transports:
   stdio   (default) the MCP client spawns this process directly. Simplest, and on
           macOS the process inherits the terminal's privacy permissions.
   serve   a loopback TCP daemon speaking newline-delimited JSON-RPC, for driving a
-          desktop from another machine over `ssh host nc 127.0.0.1 <port>`.
+          desktop from another machine over `ssh host nc 127.0.0.1 <port>`. With
+          $DESKTOP_MCP_SOCKET_DIR it listens on the Unix socket <dir>/daemon.sock
+          instead, so only the user that owns the directory can reach it.
 
 No third-party Python packages. Stdlib only, Python 3.9+.
 """
@@ -18,7 +20,9 @@ import json
 import os
 import re
 import shlex
+import socket
 import socketserver
+import stat
 import subprocess
 import sys
 import tempfile
@@ -29,6 +33,7 @@ IS_MAC = sys.platform == "darwin"
 PROTOCOL_VERSION = "2024-11-05"
 VERSION = "1.0.0"
 PORT = int(os.environ.get("DESKTOP_MCP_PORT", "8811"))
+SOCKET_DIR = os.environ.get("DESKTOP_MCP_SOCKET_DIR")
 OVERLAY_IDLE = float(os.environ.get("DESKTOP_MCP_OVERLAY_IDLE", "15"))
 
 
@@ -944,6 +949,34 @@ class Server(socketserver.ThreadingTCPServer):
     daemon_threads = True
 
 
+class UnixServer(socketserver.ThreadingUnixStreamServer):
+    daemon_threads = True
+
+
+def unix_server(directory):
+    """Listen on <directory>/daemon.sock, reachable by this user only. Loopback TCP is open
+    to every account on the machine; a 0700 directory is what keeps the others out."""
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    info = os.lstat(directory)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise OSError("%s is not a directory owned by this user" % directory)
+    os.chmod(directory, 0o700)
+    path = os.path.join(directory, "daemon.sock")
+    if os.path.lexists(path):
+        with socket.socket(socket.AF_UNIX) as probe:
+            try:
+                probe.connect(path)
+            except ConnectionRefusedError:
+                os.unlink(path)  # left by a server that is gone
+            else:
+                raise OSError("%s is already being served" % path)
+    old = os.umask(0o177)
+    try:
+        return UnixServer(path, Handler)
+    finally:
+        os.umask(old)
+
+
 CHILDREN = os.environ.get("DESKTOP_MCP_CHILDREN") or os.path.join(
     os.path.expanduser("~"), ".config", "desktop-mcp", "children")
 LIVE_CHILDREN = []
@@ -1023,19 +1056,20 @@ def serve_tcp():
     clean_leftovers()
     signal.signal(signal.SIGTERM, on_sigterm)
     srv = None
+    where = os.path.join(SOCKET_DIR, "daemon.sock") if SOCKET_DIR else "127.0.0.1:%d" % PORT
     # A relaunching predecessor can still hold the port for a moment; retry rather
     # than dying and leaving the service down.
     for i in range(40):
         try:
-            srv = Server(("127.0.0.1", PORT), Handler)
+            srv = unix_server(SOCKET_DIR) if SOCKET_DIR else Server(("127.0.0.1", PORT), Handler)
             break
         except OSError as e:
-            logline("bind %d failed (attempt %d): %s" % (PORT, i + 1, e))
+            logline("bind %s failed (attempt %d): %s" % (where, i + 1, e))
             time.sleep(1.5)
     if srv is None:
-        logline("giving up: could not bind %d" % PORT)
+        logline("giving up: could not bind %s" % where)
         sys.exit(1)
-    logline("listening on 127.0.0.1:%d backend=%s" % (PORT, BE.name))
+    logline("listening on %s backend=%s" % (where, BE.name))
     supervise_children()
     try:
         srv.serve_forever()
@@ -1049,7 +1083,8 @@ USAGE = """desktop-mcp — desktop control over MCP
                       opencode or any MCP client on the same machine.
   server.py serve     loopback TCP daemon on $DESKTOP_MCP_PORT (default 8811),
                       newline-delimited JSON-RPC. Drive it from another machine with
-                      `ssh host nc 127.0.0.1 8811`.
+                      `ssh host nc 127.0.0.1 8811`. With $DESKTOP_MCP_SOCKET_DIR:
+                      Unix socket <dir>/daemon.sock and no TCP port.
   server.py selftest  print screen_info and exit.
 """
 

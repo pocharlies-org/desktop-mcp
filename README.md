@@ -95,7 +95,12 @@ ssh somehost /usr/bin/nc 127.0.0.1 8811
 ```
 
 SSH is the whole authentication story — the daemon binds `127.0.0.1` only and has no
-tokens. Register it in a client as a stdio server whose command is that `ssh` line.
+tokens. That port is open to **every account on the machine**. Where other users run code
+there (CI runners, say), set `DESKTOP_MCP_SOCKET_DIR` (in the `env` file next to
+`boot.sh` on macOS): the daemon then listens only on `<dir>/daemon.sock`, in a 0700
+directory, and you connect with `ssh somehost /usr/bin/nc -U <dir>/daemon.sock`.
+
+Register it in a client as a stdio server whose command is that `ssh` line.
 
 Clients connect to every registered server when they start. To open the connection only
 when a tool is actually called, put `remote.py` in front of the same line:
